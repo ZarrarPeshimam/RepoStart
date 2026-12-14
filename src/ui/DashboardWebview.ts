@@ -193,8 +193,23 @@ export function getDashboardHTML(
       font-size: 11px; color: var(--text-secondary); }
     .svc-dot { width: 8px; height: 8px; border-radius: 50%; }
     .svc-running { background: var(--green); }
-    .svc-stopped { background: var(--red); }
-    .svc-starting { background: var(--yellow); animation: pulse 1s infinite; }
+    .svc-stopped { background: var(--text-muted); }
+    .svc-exited  { background: var(--text-muted); }
+    .svc-failed  { background: var(--red); }
+    .svc-starting, .svc-stopping { background: var(--yellow); animation: pulse 1s infinite; }
+    .service-card.svc-col { flex-direction: column; align-items: stretch; gap: 4px; }
+    .svc-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .svc-path { font-family: var(--font-mono); font-size: 10px; font-weight: 400;
+      color: var(--text-muted); margin-left: 6px; }
+    .svc-meta { font-family: var(--font-mono); font-size: 10px; color: var(--text-muted); }
+    .svc-error { font-size: 10.5px; color: var(--red); word-break: break-word; }
+    .svc-actions { display: flex; gap: 6px; margin-top: 2px; }
+    .btn-xs { padding: 2px 9px; font-size: 10.5px; border-radius: var(--radius-sm);
+      border: 1px solid var(--border-light); background: var(--bg-card);
+      color: var(--text-secondary); cursor: pointer; font-family: inherit; }
+    .btn-xs:hover:not(:disabled) { border-color: var(--accent); color: var(--text-primary); }
+    .btn-xs:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-xs.danger:hover:not(:disabled) { border-color: var(--red); color: var(--red); }
 
     /* ─── Repo Structure ───────────────────────────── */
     .structure-tree { font-family: var(--font-mono); font-size: 11.5px;
@@ -959,19 +974,44 @@ export function getDashboardHTML(
     for (let i = 0; i < keys.length; i++) {
       const rel = keys[i];
       const s = serviceStatuses[rel];
-      const stateLabel = s.state === 'running' ? '🟢 Running' : s.state === 'starting' ? '🟡 Starting' : '🔴 Stopped';
-      cardsHTML += '<div class="service-card">' +
-                   '  <span class="service-label">' + escHtml(s.label) + '</span>' +
-                   '  <span class="service-state">' +
-                        stateLabel +
-                   '  </span>' +
+      const active = s.state === 'starting' || s.state === 'running' || s.state === 'stopping';
+      const stateText = { starting: 'Starting', running: 'Running', stopping: 'Stopping',
+                          stopped: 'Stopped', exited: 'Exited', failed: 'Failed' }[s.state] || s.state;
+      const meta = [];
+      if (s.pid && active) meta.push('pid ' + s.pid);
+      if (s.exitCode !== undefined && s.exitCode !== null && !active) meta.push('exit code ' + s.exitCode);
+      if (s.signal && !active) meta.push('signal ' + s.signal);
+      if (s.restartCount) meta.push('restarted ' + s.restartCount + '×');
+      const sid = escAttr(s.serviceId || s.relativePath);
+      cardsHTML += '<div class="service-card svc-col">' +
+                   '  <div class="svc-row">' +
+                   '    <span class="service-label">' + escHtml(s.label) +
+                   '      <span class="svc-path">' + escHtml(s.relativePath) + '</span></span>' +
+                   '    <span class="service-state"><span class="svc-dot svc-' + escAttr(s.state) + '"></span>' +
+                          stateText + '</span>' +
+                   '  </div>' +
+                   (meta.length ? '<div class="svc-meta">' + escHtml(meta.join(' · ')) + '</div>' : '') +
+                   (s.error ? '<div class="svc-error">⚠ ' + escHtml(s.error) + '</div>' : '') +
+                   '  <div class="svc-actions">' +
+                   (active ? '<button class="btn-xs danger" data-svc-act="stop" data-sid="' + sid + '"' +
+                             (s.state === 'stopping' ? ' disabled' : '') + '>■ Stop</button>' : '') +
+                   '    <button class="btn-xs" data-svc-act="restart" data-sid="' + sid + '"' +
+                             (s.state === 'stopping' ? ' disabled' : '') + '>↻ ' + (active ? 'Restart' : 'Start') + '</button>' +
+                   '  </div>' +
                    '</div>';
     }
+    const anyActive = keys.some(function(k) {
+      const st = serviceStatuses[k].state;
+      return st === 'starting' || st === 'running' || st === 'stopping';
+    });
 
     return '<div class="service-grid">' + cardsHTML + '</div>' +
-           '<button class="btn btn-green" style="width:100%" onclick="handleRunProject()">' +
+           '<div style="display:flex;gap:6px">' +
+           '<button class="btn btn-green" style="flex:1" onclick="handleRunProject()">' +
            '  <span class="btn-icon">▶</span> Run Project' +
-           '</button>';
+           '</button>' +
+           (anyActive ? '<button class="btn btn-muted" data-svc-act="stopAll">■ Stop All</button>' : '') +
+           '</div>';
   }
 
   function renderStructureViz(analysis) {
@@ -1488,6 +1528,21 @@ export function getDashboardHTML(
     if (!str) return '';
     return String(str).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
   }
+
+  function escAttr(str) {
+    return escHtml(str).replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+  }
+
+  // Service Stop / Restart / Stop All (delegated; ids come from data attributes)
+  document.addEventListener('click', function(e) {
+    const btn = e.target.closest ? e.target.closest('[data-svc-act]') : null;
+    if (!btn || btn.disabled) return;
+    const act = btn.getAttribute('data-svc-act');
+    const sid = btn.getAttribute('data-sid');
+    if (act === 'stop')    vscode.postMessage({ type: 'stopService',    payload: { serviceId: sid } });
+    if (act === 'restart') vscode.postMessage({ type: 'restartService', payload: { serviceId: sid } });
+    if (act === 'stopAll') vscode.postMessage({ type: 'stopAllServices' });
+  });
 
   function cap(s) {
     if (!s) return '—';

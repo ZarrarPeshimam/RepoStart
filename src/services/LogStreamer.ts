@@ -3,7 +3,7 @@ import { EventEmitter } from 'events';
 import { LogEntry, LogLevel } from '../types';
 import { now, uid } from '../utils/fs';
 
-const UNSUPPORTED_SHELL_PATTERNS = [
+export const UNSUPPORTED_SHELL_PATTERNS = [
   /&&/,
   /&/,
   /;/,

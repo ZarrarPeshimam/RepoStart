@@ -5,7 +5,10 @@ import { analyzeRepository } from '../analyzers/RepositoryAnalyzer';
 import { ActivityTimeline, TimelineStep } from '../services/ActivityTimeline';
 import { LogStreamer } from '../services/LogStreamer';
 import { SetupEngine } from '../runners/SetupEngine';
-import { StartupRunner } from '../runners/StartupRunner';
+import { StartupRunner, StartSummary } from '../runners/StartupRunner';
+import { ProcessManager } from '../runners/ProcessManager';
+import { LifecycleReporter, toServiceStatus } from '../services/LifecycleReporter';
+import { ServiceTerminals } from './ServiceTerminals';
 import { EnvBootstrap } from '../runners/EnvBootstrap';
 import { SettingsManager } from '../services/SettingsManager';
 import { PythonEnvEngine } from '../runners/PythonEnvEngine';
@@ -27,8 +30,11 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
 
   private _view?: vscode.WebviewView;
   private _analysis?: RepoAnalysis;
-  private _startupRunner?: StartupRunner;
   private _setupRunning = false;
+  private _processManager: ProcessManager;
+  private _terminals: ServiceTerminals;
+  private _reporter: LifecycleReporter;
+  private _sinks?: { timeline: ActivityTimeline; streamer: LogStreamer };
   private _settingsManager: SettingsManager;
 
   private _summary: SetupSummary = {
@@ -49,6 +55,18 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
     private readonly _context: vscode.ExtensionContext
   ) {
     this._settingsManager = new SettingsManager(_context);
+
+    // Single, long-lived owner of every process RepoStart launches.
+    this._processManager = new ProcessManager({ allowedRoot: () => this._getWorkspaceRoot() });
+    this._terminals = new ServiceTerminals(this._processManager);
+    this._reporter = new LifecycleReporter(this._processManager, {
+      getSinks: () => this._getSinks(),
+      onStatus: (status: ServiceStatus) => {
+        const idx = this._serviceStatuses.findIndex((s) => s.relativePath === status.relativePath);
+        if (idx >= 0) { this._serviceStatuses[idx] = status; } else { this._serviceStatuses.push(status); }
+        this._postMessage({ type: 'serviceStatusUpdate', payload: status });
+      },
+    });
   }
 
   resolveWebviewView(
@@ -75,6 +93,10 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
               this._triggerAnalysis();
             }
             this._sendSettings();
+            // Webview may have been recreated: replay authoritative process state.
+            for (const snap of this._processManager.list()) {
+              this._postMessage({ type: 'serviceStatusUpdate', payload: toServiceStatus(snap) });
+            }
             break;
 
           case 'runSetup':
@@ -109,6 +131,18 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
           case 'downloadLogs':
             this._downloadLogs();
             break;
+
+          case 'stopService':
+            this._withKnownService(message.payload?.serviceId, (id) => this._processManager.stop(id));
+            break;
+
+          case 'restartService':
+            this._withKnownService(message.payload?.serviceId, (id) => this._processManager.restart(id));
+            break;
+
+          case 'stopAllServices':
+            void this._processManager.stopAll();
+            break;
         }
       }
     );
@@ -137,8 +171,44 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
     return this._runProject();
   }
 
-  dispose(): void {
-    this._startupRunner?.killAll();
+  /** Stops every RepoStart-owned process and closes service terminals. */
+  async dispose(): Promise<void> {
+    try {
+      await this._processManager.dispose();
+    } finally {
+      this._reporter.dispose();
+      this._terminals.dispose();
+    }
+  }
+
+  /** Only ids the ProcessManager already owns are honoured — never arbitrary input. */
+  private _withKnownService(serviceId: unknown, action: (id: string) => Promise<unknown>): void {
+    if (typeof serviceId !== 'string' || !this._processManager.get(serviceId)) { return; }
+    action(serviceId).catch((err: Error) => {
+      vscode.window.showErrorMessage(`RepoStart: ${err.message}`);
+    });
+  }
+
+  private _attachSinks(timeline: ActivityTimeline, streamer: LogStreamer): void {
+    timeline.on('update', (event: TimelineEvent) => {
+      this._postMessage({ type: 'timelineUpdate', payload: event });
+      // Accumulate: upsert by id so updates overwrite the original add
+      const idx = this._timelineEvents.findIndex((e) => e.id === event.id);
+      if (idx >= 0) { this._timelineEvents[idx] = event; }
+      else { this._timelineEvents.push(event); }
+    });
+
+    streamer.on('log', (entry: LogEntry) => {
+      this._postMessage({ type: 'logEntry', payload: entry });
+      this._logs.push(entry);
+    });
+    this._sinks = { timeline, streamer };
+  }
+
+  /** Timeline/log sinks that lifecycle events (crashes, stops) report into. */
+  private _getSinks(): { timeline: ActivityTimeline; streamer: LogStreamer } {
+    if (!this._sinks) { this._attachSinks(new ActivityTimeline(), new LogStreamer()); }
+    return this._sinks!;
   }
 
   private async _triggerAnalysis(): Promise<void> {
@@ -186,7 +256,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
 
     this._setupRunning = true;
     this._summary = { depsInstalled: false, envGenerated: false, appsStarted: false, errorCount: 0, pythonProjects: [] };
-    this._serviceStatuses = [];
+    // _serviceStatuses is kept: running services survive a re-run of setup.
     this._timelineEvents = [];
     this._logs = [];
 
@@ -195,19 +265,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
 
     const timeline = new ActivityTimeline();
     const streamer = new LogStreamer();
-
-    timeline.on('update', (event: TimelineEvent) => {
-      this._postMessage({ type: 'timelineUpdate', payload: event });
-      // Accumulate: upsert by id so updates overwrite the original add
-      const idx = this._timelineEvents.findIndex((e) => e.id === event.id);
-      if (idx >= 0) { this._timelineEvents[idx] = event; }
-      else { this._timelineEvents.push(event); }
-    });
-
-    streamer.on('log', (entry: LogEntry) => {
-      this._postMessage({ type: 'logEntry', payload: entry });
-      this._logs.push(entry);
-    });
+    this._attachSinks(timeline, streamer);
 
     try {
       const detectEvent = timeline.addEvent('✓ Repository detected', 'running');
@@ -285,6 +343,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
         timeline.updateEvent(ev.id, 'skipped');
       }
 
+      let launch: StartSummary | undefined;
       let updatedPythonProjects = analysis.pythonProjects || [];
       if (hasPython) {
         const pythonEnvEngine = new PythonEnvEngine({
@@ -310,15 +369,22 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
       this._postMessage({ type: 'envStatusUpdate', payload: envStatus });
 
       if (settings.autoRunAfterSetup) {
-        await this._launchApps(analysis.apps, timeline, streamer, settings);
-        this._summary.appsStarted = true;
+        launch = await this._launchApps(analysis.apps, timeline, streamer, settings);
+        this._summary.appsStarted = launch.started.length + launch.skipped.length > 0;
+        if (launch.failed.length > 0) { this._summary.errorCount += launch.failed.length; }
       } else {
         const skipEv = timeline.addEvent('Auto Run disabled — skipping service launch', 'skipped');
         timeline.updateEvent(skipEv.id, 'skipped');
       }
 
       const completeEvent = timeline.addEvent(TimelineStep.COMPLETE, 'success');
-      timeline.updateEvent(completeEvent.id, 'success', '✓ Applications running');
+      timeline.updateEvent(
+        completeEvent.id,
+        'success',
+        launch && launch.failed.length > 0
+          ? `⚠ ${launch.failed.length} service(s) failed to start`
+          : '✓ Applications running'
+      );
       streamer.system('✓ RepoStart setup complete!');
 
       this._postMessage({ type: 'setupSummaryUpdate', payload: this._summary });
@@ -365,26 +431,20 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
     const streamer = new LogStreamer();
     this._timelineEvents = [];
     this._logs = [];
-
-    timeline.on('update', (event: TimelineEvent) => {
-      this._postMessage({ type: 'timelineUpdate', payload: event });
-      const idx = this._timelineEvents.findIndex((e) => e.id === event.id);
-      if (idx >= 0) { this._timelineEvents[idx] = event; }
-      else { this._timelineEvents.push(event); }
-    });
-    streamer.on('log', (entry: LogEntry) => {
-      this._postMessage({ type: 'logEntry', payload: entry });
-      this._logs.push(entry);
-    });
+    this._attachSinks(timeline, streamer);
 
     this._postMessage({ type: 'clearLogs' });
     streamer.system('RepoStart: Run Project — launching applications…');
 
     try {
-      await this._launchApps(analysis.apps, timeline, streamer, settings);
+      const result = await this._launchApps(analysis.apps, timeline, streamer, settings);
+      const failed = result.failed.length;
       this._postMessage({
         type: 'setupComplete',
-        payload: { success: true, message: 'Applications launched' },
+        payload: {
+          success: failed === 0,
+          message: failed === 0 ? 'Applications launched' : `${failed} service(s) failed to start`,
+        },
       });
     } catch (err) {
       const message = (err as Error).message;
@@ -397,7 +457,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
     timeline: ActivityTimeline,
     streamer: LogStreamer,
     settings: RepoStartSettings
-  ): Promise<void> {
+  ): Promise<StartSummary> {
     const filtered = apps.filter((app) => {
       if (app.isFrontend && !settings.autoLaunchFrontend) { return false; }
       if (app.isBackend  && !settings.autoLaunchBackend)  { return false; }
@@ -408,23 +468,12 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
       apps: filtered,
       timeline,
       streamer,
-      onServiceStatus: (status: ServiceStatus) => {
-        const idx = this._serviceStatuses.findIndex(
-          (s) => s.relativePath === status.relativePath
-        );
-        if (idx >= 0) {
-          this._serviceStatuses[idx] = status;
-        } else {
-          this._serviceStatuses.push(status);
-        }
-        this._postMessage({ type: 'serviceStatusUpdate', payload: status });
-      },
+      manager: this._processManager,
+      terminals: this._terminals,
     });
 
-    this._startupRunner?.killAll();
-    this._startupRunner = runner;
-
-    await runner.start();
+    // Services that are already running are skipped by the manager (no duplicates).
+    return runner.start();
   }
 
   private async _downloadReport(): Promise<void> {
@@ -496,9 +545,14 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
       `Errors:           ${this._summary.errorCount}`,
       '',
       '── Service Status ─────────────────────────',
-      ...this._serviceStatuses.map(
-        (s) => `${s.label.padEnd(16)}  ${s.state === 'running' ? '🟢 Running' : '🔴 Stopped'}`
-      ),
+      ...this._serviceStatuses.map((s) => {
+        const extra = [
+          s.pid ? `pid ${s.pid}` : '',
+          s.exitCode !== undefined && s.exitCode !== null ? `exit ${s.exitCode}` : '',
+          s.error ?? '',
+        ].filter(Boolean).join(', ');
+        return `${s.label.padEnd(16)}  ${s.state.toUpperCase()}${extra ? `  (${extra})` : ''}`;
+      }),
       '',
       '── Apps Detected ──────────────────────────',
       ...analysis.apps.map(
