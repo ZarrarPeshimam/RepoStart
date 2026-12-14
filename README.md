@@ -75,13 +75,16 @@ repostart/
 │   ├── runners/
 │   │   ├── SetupEngine.ts          
 │   │   ├── StartupRunner.ts        
+│   │   ├── ProcessManager.ts       # process tracking, monitoring, stop/restart
 │   │   └── EnvBootstrap.ts         
 │   ├── services/
 │   │   ├── ActivityTimeline.ts     
+│   │   ├── LifecycleReporter.ts    # process events -> timeline/logs/dashboard
 │   │   ├── LogStreamer.ts          
 │   │   └── SettingsManager.ts    
 │   ├── ui/
 │   │   ├── SidebarProvider.ts     
+│   │   ├── ServiceTerminals.ts     # VS Code terminal view of managed processes
 │   │   └── DashboardWebview.ts     
 │   ├── utils/
 │   │   └── fs.ts                  
@@ -188,7 +191,36 @@ RepoStart Frontend
 RepoStart Backend
 ```
 
-This allows developers to interact with running services exactly as they would manually.
+Each terminal mirrors the output of a RepoStart-managed process (see below). You can type into it, press `Ctrl+C` to stop that service, or close the tab to stop it.
+
+---
+
+## Process Lifecycle Manager
+
+RepoStart tracks and manages every service it launches, instead of just typing a command into a terminal.
+
+**How it works.** Services are started as Node.js child processes (no shell; the command is an executable plus an argument array) owned by a single `ProcessManager`. The VS Code terminal is a view onto that process, so RepoStart knows the real PID and exit code, which VS Code's terminal API does not expose for commands sent with `sendText`.
+
+**What you get**
+
+* **Tracking:** each service has an id (its folder), command, working directory, PID, start/end time and state. Frontend, backend and other services run side by side.
+* **States:** `starting`, `running`, `stopping`, `stopped` (you stopped it), `exited` (exit code 0 on its own) and `failed` (could not launch, non-zero exit, or killed by a signal).
+* **Monitoring:** unexpected exits are detected with their exit code/signal and the last lines of output. "Port already in use" (`EADDRINUSE`) is recognised and reported with the port number.
+* **Stop / Restart / Stop All:** per-service buttons in the dashboard's Service Status section, plus Stop All. Stopping signals the service's whole process tree (process group on macOS/Linux, `taskkill /T` on Windows), escalating to a force kill after 5 seconds.
+* **Duplicate protection:** Run Project skips services that are already running. Restart is the explicit way to replace one.
+* **Partial failure:** if one service fails to launch, the others keep running and the failure is reported.
+* **Cleanup:** closing a service's terminal stops that service; deactivating the extension stops everything RepoStart started.
+* **Timeline and logs:** lifecycle events (start, running, crash, stop, restart, port conflict, skipped duplicate) appear in the existing Timeline and Logs tabs and in the downloadable report.
+
+**Safety.** Only processes RepoStart spawned are ever signalled; there is no way to target an arbitrary PID. Script names and custom start commands containing shell syntax are refused. Working directories must exist and be inside the workspace. Values of secret-looking environment variables (names containing `SECRET`, `TOKEN`, `PASSWORD`, `KEY`, etc.) are redacted from logs.
+
+**Limitations**
+
+* "Running" is a heuristic: a process is marked running when it prints a readiness message (e.g. `localhost:3000`) or stays alive for 2 seconds. RepoStart does not probe ports or HTTP health.
+* Port conflicts are detected from the service's own output, not by checking ports beforehand.
+* Output is piped rather than attached to a real TTY, so some tools may not show colours or interactive prompts.
+* On macOS/Linux services run in their own process group. If the VS Code extension host is killed abruptly (crash or `kill -9`), `deactivate` does not run and those services can be left running.
+* Only services launched by RepoStart in the current VS Code session are tracked. Processes started earlier or elsewhere are never adopted or stopped.
 
 ---
 
@@ -259,6 +291,7 @@ Useful for:
 * Setup Activity Timeline
 * Live Logs
 * Multi-Terminal Execution
+* Process Lifecycle Manager
 * Downloadable Reports
 
 ---

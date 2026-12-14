@@ -48,11 +48,16 @@ export function activate(context: vscode.ExtensionContext): void {
     })
   );
 
+  // Safety net: if VS Code disposes subscriptions without calling deactivate().
+  context.subscriptions.push({ dispose: () => { void sidebarProvider?.dispose(); } });
+
   console.log('[RepoStart] Extension activated ✓');
 }
 
-export function deactivate(): void {
+export async function deactivate(): Promise<void> {
   console.log('[RepoStart] Extension deactivating…');
-  sidebarProvider?.dispose();
+  const provider = sidebarProvider;
   sidebarProvider = undefined;
+  // Returning the promise lets VS Code wait while owned processes are stopped.
+  await provider?.dispose();
 }

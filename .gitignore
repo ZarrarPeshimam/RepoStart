@@ -55,3 +55,7 @@ repostart-timeline.txt
 
 # Extension test artifacts
 test-results/
+
+diff.txt
+.shareignore
+repostart-share.zip

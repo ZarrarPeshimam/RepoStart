@@ -70,13 +70,32 @@ export interface LogEntry {
   category?: LogCategory;
 }
 
-export type ServiceState = 'running' | 'stopped' | 'starting' | 'error';
+/**
+ * Lifecycle state of a service RepoStart launched.
+ *  starting – spawned, not yet confirmed healthy
+ *  running  – alive past the readiness check (or printed a readiness message)
+ *  stopping – stop requested, waiting for the process to exit
+ *  stopped  – exited because the user/RepoStart asked it to
+ *  exited   – exited on its own with code 0
+ *  failed   – could not launch, or exited non-zero / by signal unexpectedly
+ */
+export type ServiceState = 'starting' | 'running' | 'stopping' | 'stopped' | 'exited' | 'failed';
 
 export interface ServiceStatus {
-  label: string;         
+  label: string;
   relativePath: string;
   state: ServiceState;
   pid?: number;
+  /** Stable id of the managed process (the app's relative path). */
+  serviceId?: string;
+  command?: string;
+  cwd?: string;
+  startedAt?: string;
+  endedAt?: string;
+  exitCode?: number | null;
+  signal?: string | null;
+  error?: string;
+  restartCount?: number;
 }
 
 export interface SetupSummary {
@@ -129,4 +148,7 @@ export type WebviewToExtensionMessage =
   | { type: 'getSettings' }
   | { type: 'downloadReport'; payload?: { logs: LogEntry[] } }
   | { type: 'downloadTimeline' }
-  | { type: 'downloadLogs' };
+  | { type: 'downloadLogs' }
+  | { type: 'stopService'; payload: { serviceId: string } }
+  | { type: 'restartService'; payload: { serviceId: string } }
+  | { type: 'stopAllServices' };

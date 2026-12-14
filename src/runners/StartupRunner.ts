@@ -1,165 +1,141 @@
-import * as vscode from 'vscode';
 import { EventEmitter } from 'events';
-import { AppFolder, LogEntry, LogLevel, PackageManager, ServiceStatus, ServiceState } from '../types';
+import { AppFolder, LogEntry } from '../types';
 import { ActivityTimeline, TimelineStep } from '../services/ActivityTimeline';
 import { now, uid } from '../utils/fs';
+import { isValidScriptName, LaunchSpec, parseSimpleCommand, ProcessManager } from './ProcessManager';
 
-function runCommand(pm: PackageManager, script: string): string {
-  switch (pm) {
-    case 'pnpm': return `pnpm run ${script}`;
-    case 'yarn': return `yarn ${script}`;
-    default:     return `npm run ${script}`;
+/** Role-based label used for the service card and terminal name. */
+export function serviceLabel(app: AppFolder): string {
+  return app.isFrontend ? 'Frontend' : app.isBackend ? 'Backend' : app.label;
+}
+
+/**
+ * Build a shell-free launch spec for an app. Script names and custom commands
+ * are validated because the executable + args array is never passed to a shell
+ * on POSIX, and is re-parsed by cmd.exe on Windows.
+ */
+export function buildLaunchSpec(app: AppFolder): { spec?: LaunchSpec; error?: string } {
+  const base = {
+    id: app.relativePath,
+    label: serviceLabel(app),
+    cwd: app.path,
+    category: app.isFrontend ? 'FRONTEND' as const : app.isBackend ? 'BACKEND' as const : 'SYSTEM' as const,
+  };
+
+  if (app.startScript !== null) {
+    if (!isValidScriptName(app.startScript)) {
+      return { error: `Refusing to run script "${app.startScript}": name contains unsupported characters.` };
+    }
+    const bin = app.packageManager === 'pnpm' ? 'pnpm' : app.packageManager === 'yarn' ? 'yarn' : 'npm';
+    return { spec: { ...base, executable: bin, args: ['run', app.startScript], displayCommand: `${bin} run ${app.startScript}` } };
   }
-}
 
-function terminalLabel(app: AppFolder): string {
-  if (app.isFrontend) { return 'RepoStart Frontend'; }
-  if (app.isBackend)  { return 'RepoStart Backend'; }
-  return `RepoStart ${app.label}`;
-}
-
-interface ErrorGuidance {
-  pattern: RegExp;
-  message: string;
-}
-
-const ERROR_PATTERNS: ErrorGuidance[] = [
-  { pattern: /EADDRINUSE|address already in use|port.*in use/i, message: '⚠ Port may already be in use. Try stopping other processes or change the port.' },
-  { pattern: /cannot find module|module not found/i,             message: '⚠ Missing module detected. Try running npm install again.' },
-  { pattern: /npm error|yarn error|pnpm error/i,                message: '⚠ Dependency installation failure detected. Check the Logs tab.' },
-  { pattern: /ENOENT.*\.env/i,                                  message: '⚠ Environment file missing. Check your .env configuration.' },
-];
-
-function detectErrorGuidance(line: string): string | null {
-  for (const { pattern, message } of ERROR_PATTERNS) {
-    if (pattern.test(line)) { return message; }
+  const parsed = app.startCommand ? parseSimpleCommand(app.startCommand) : null;
+  if (!parsed) {
+    return { error: `Unsupported start command "${app.startCommand ?? ''}" (shell syntax is not allowed).` };
   }
-  return null;
+  return { spec: { ...base, ...parsed, displayCommand: app.startCommand } };
+}
+
+/** Optional UI hook: opens a VS Code terminal that mirrors a service's output. */
+export interface ServiceTerminalHost {
+  open(serviceId: string, label: string, splitWithServiceId?: string): void;
 }
 
 export interface StartupRunnerOptions {
   apps: AppFolder[];
   timeline: ActivityTimeline;
   streamer: EventEmitter & { system: (msg: string, src?: string) => void };
-  onServiceStatus?: (status: ServiceStatus) => void;
+  manager: ProcessManager;
+  terminals?: ServiceTerminalHost;
+}
+
+export interface StartSummary {
+  started: string[];
+  failed: string[];
+  skipped: string[];
 }
 
 export class StartupRunner {
   private apps: AppFolder[];
   private timeline: ActivityTimeline;
   private streamer: StartupRunnerOptions['streamer'];
-  private onServiceStatus?: (status: ServiceStatus) => void;
-
-  private terminals: vscode.Terminal[] = [];
+  private manager: ProcessManager;
+  private terminals?: ServiceTerminalHost;
 
   constructor(opts: StartupRunnerOptions) {
-    this.apps             = opts.apps;
-    this.timeline         = opts.timeline;
-    this.streamer         = opts.streamer;
-    this.onServiceStatus  = opts.onServiceStatus;
+    this.apps = opts.apps;
+    this.timeline = opts.timeline;
+    this.streamer = opts.streamer;
+    this.manager = opts.manager;
+    this.terminals = opts.terminals;
   }
 
-  async start(): Promise<void> {
+  async start(): Promise<StartSummary> {
+    const summary: StartSummary = { started: [], failed: [], skipped: [] };
     const appsWithScript = this.apps.filter((a) => a.startScript !== null || a.startCommand !== undefined);
 
     if (appsWithScript.length === 0) {
       this.streamer.system('No startup scripts detected — skipping service launch.');
       const event = this.timeline.addEvent(TimelineStep.STARTING_SERVICES, 'skipped');
       this.timeline.updateEvent(event.id, 'skipped', 'No start scripts found');
-      return;
+      return summary;
     }
 
     const parentEvent = this.timeline.addEvent(TimelineStep.STARTING_SERVICES, 'running');
-    this.streamer.system('Launching services in VS Code terminals…');
+    this.streamer.system('Launching services as RepoStart-managed processes (output mirrored to VS Code terminals)…');
 
-    const frontendApp = appsWithScript.find((a) => a.isFrontend);
-    const backendApp  = appsWithScript.find((a) => a.isBackend);
-    const otherApps   = appsWithScript.filter((a) => !a.isFrontend && !a.isBackend);
+    const frontend = appsWithScript.find((a) => a.isFrontend);
+    const backend = appsWithScript.find((a) => a.isBackend);
+    const others = appsWithScript.filter((a) => !a.isFrontend && !a.isBackend);
+    const ordered = [frontend, backend, ...others].filter((a): a is AppFolder => !!a);
 
-    let firstTerminal: vscode.Terminal | undefined;
-
-    if (frontendApp) {
-      firstTerminal = this._launchInTerminal(frontendApp);
-    }
-
-    if (backendApp) {
-      if (firstTerminal) {
-        this._launchInTerminal(backendApp, firstTerminal);
-      } else {
-        firstTerminal = this._launchInTerminal(backendApp);
+    // Partial failure is expected: one service failing must not block the rest.
+    let splitParent: string | undefined;
+    for (const app of ordered) {
+      const { spec, error } = buildLaunchSpec(app);
+      if (!spec) {
+        summary.failed.push(app.relativePath);
+        this.reportLaunchError(app, error ?? 'Invalid start configuration.');
+        continue;
       }
+
+      const splitWith = app === backend && frontend ? splitParent : undefined;
+      this.terminals?.open(spec.id, spec.label, splitWith);
+      if (app === frontend) { splitParent = spec.id; }
+
+      const result = await this.manager.start(spec);
+      if (result.ok) { summary.started.push(app.relativePath); }
+      else if (result.reason === 'already-running') { summary.skipped.push(app.relativePath); }
+      else { summary.failed.push(app.relativePath); }
     }
 
-    for (const app of otherApps) {
-      this._launchInTerminal(app);
-    }
-
-    this.timeline.updateEvent(
-      parentEvent.id,
-      'success',
-      `${appsWithScript.length} terminal(s) launched`
-    );
-
-    this.streamer.system(
-      `✓ ${appsWithScript.length} service(s) started in VS Code terminals` +
-      (frontendApp && backendApp ? ' (split terminal requested)' : '')
-    );
+    const detail =
+      `${summary.started.length} started` +
+      (summary.skipped.length ? `, ${summary.skipped.length} already running` : '') +
+      (summary.failed.length ? `, ${summary.failed.length} failed (${summary.failed.join(', ')})` : '');
+    this.timeline.updateEvent(parentEvent.id, summary.failed.length ? 'error' : 'success', detail);
+    this.streamer.system(`${summary.failed.length ? '⚠' : '✓'} Services: ${detail}`);
+    return summary;
   }
 
-  private _launchInTerminal(
-    app: AppFolder,
-    parentTerminal?: vscode.Terminal
-  ): vscode.Terminal {
-    const cmd = app.startScript !== null
-      ? runCommand(app.packageManager, app.startScript)
-      : app.startCommand!;  // guaranteed non-null — caller filters on startScript||startCommand
-    const name    = terminalLabel(app);
-    const source  = `${app.startScript ?? app.startCommand} [${app.relativePath}]`;
+  /** Stop everything RepoStart launched (compat wrapper). */
+  async killAll(): Promise<void> {
+    await this.manager.stopAll();
+  }
 
-    const eventLabel = `Starting ${name}`;
-    const event = this.timeline.addEvent(eventLabel, 'running');
-
-    this.streamer.system(`Launching: ${cmd}  (in ${app.relativePath})`, source);
-
-    const terminalOptions: vscode.TerminalOptions = {
-      name,
-      cwd: app.path,
-      env: process.env as Record<string, string>,
-      ...(parentTerminal ? { location: { parentTerminal } } : {}),
-    };
-
-    const terminal = vscode.window.createTerminal(terminalOptions);
-    terminal.show(false); // false = don't steal focus
-    terminal.sendText(cmd);
-
-    this.terminals.push(terminal);
-
-    const role = app.isFrontend ? 'Frontend' : app.isBackend ? 'Backend' : app.label;
-    this.onServiceStatus?.({
-      label: role,
-      relativePath: app.relativePath,
-      state: 'running',
-    });
-
-    this.timeline.updateEvent(event.id, 'success', `Terminal: ${name}`);
-
-    const logEntry: LogEntry = {
+  private reportLaunchError(app: AppFolder, message: string): void {
+    const label = serviceLabel(app);
+    const ev = this.timeline.addEvent(`Starting ${label}`, 'running');
+    this.timeline.updateEvent(ev.id, 'error', message);
+    const entry: LogEntry = {
       id: uid(),
-      level: 'success',
-      source,
-      message: `▶ ${cmd} — terminal: ${name}`,
+      level: 'error',
+      source: `${label} [${app.relativePath}]`,
+      message,
       timestamp: now(),
       category: app.isFrontend ? 'FRONTEND' : app.isBackend ? 'BACKEND' : 'SYSTEM',
     };
-    this.streamer.emit('log', logEntry);
-
-    return terminal;
-  }
-
-  killAll(): void {
-    for (const t of this.terminals) {
-      try { t.dispose(); } catch { /* already disposed */ }
-    }
-    this.terminals = [];
+    this.streamer.emit('log', entry);
   }
 }
